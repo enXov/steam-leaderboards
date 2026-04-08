@@ -465,6 +465,64 @@ static std::string RepeatStr(const char* s, int n) {
     for (int i = 0; i < n; i++) result += s;
     return result;
 }
+
+// Calculate display width (terminal columns) of a UTF-8 string
+static int Utf8DisplayWidth(const std::string& s) {
+    int width = 0;
+    for (size_t i = 0; i < s.size(); ) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80)       { width += 1; i += 1; }  // ASCII
+        else if (c < 0xC0)  { i += 1; }               // continuation byte (skip)
+        else if (c < 0xE0)  { width += 1; i += 2; }  // 2-byte (Latin ext, Cyrillic)
+        else if (c < 0xF0)  {
+            // 3-byte: CJK fullwidth chars (U+1100..U+FFDC range, simplified)
+            // Most common CJK range: U+2E80-U+9FFF, U+F900-U+FAFF
+            uint32_t cp = ((c & 0x0F) << 12) | (((unsigned char)s[i+1] & 0x3F) << 6) | ((unsigned char)s[i+2] & 0x3F);
+            if ((cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+                (cp >= 0xFE30 && cp <= 0xFE6F) || (cp >= 0xFF01 && cp <= 0xFF60) ||
+                (cp >= 0xFFE0 && cp <= 0xFFE6))
+                width += 2;  // fullwidth
+            else
+                width += 1;  // normal width
+            i += 3;
+        }
+        else { width += 2; i += 4; }  // 4-byte (emoji etc, usually double-width)
+    }
+    return width;
+}
+
+// Truncate a UTF-8 string to fit within maxDisplayCols columns, appending "..."
+static std::string TruncateUtf8(const std::string& s, int maxDisplayCols) {
+    int width = 0;
+    size_t lastPos = 0;
+    for (size_t i = 0; i < s.size(); ) {
+        unsigned char c = (unsigned char)s[i];
+        int charWidth = 1;
+        int charBytes = 1;
+        if (c < 0x80)       { charBytes = 1; charWidth = 1; }
+        else if (c < 0xC0)  { charBytes = 1; charWidth = 0; }  // continuation
+        else if (c < 0xE0)  { charBytes = 2; charWidth = 1; }
+        else if (c < 0xF0)  {
+            charBytes = 3;
+            uint32_t cp = ((c & 0x0F) << 12) | (((unsigned char)s[i+1] & 0x3F) << 6) | ((unsigned char)s[i+2] & 0x3F);
+            if ((cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+                (cp >= 0xFE30 && cp <= 0xFE6F) || (cp >= 0xFF01 && cp <= 0xFF60) ||
+                (cp >= 0xFFE0 && cp <= 0xFFE6))
+                charWidth = 2;
+            else
+                charWidth = 1;
+        }
+        else { charBytes = 4; charWidth = 2; }
+
+        if (width + charWidth > maxDisplayCols - 3) { // -3 for "..."
+            return s.substr(0, lastPos) + "...";
+        }
+        width += charWidth;
+        i += charBytes;
+        lastPos = i;
+    }
+    return s; // no truncation needed
+}
 static void PrintLeaderboardInfo(const LeaderboardTask& task) {
     printf(CLR_BOLD "    ├─ Sort:    " CLR_RESET "%s\n", SortMethodStr(task.sortMethod));
     printf(CLR_BOLD "    ├─ Display: " CLR_RESET "%s\n", DisplayTypeStr(task.displayType));
@@ -501,42 +559,46 @@ static void PrintTop10(const CSteamLeaderboardUploader& uploader, ELeaderboardDi
         return;
     }
 
-    // Calculate dynamic column widths
-    int maxNameLen = 6; // minimum "Player" header width
-    int maxScoreLen = 5; // minimum "Score" header width
+    // Calculate dynamic column widths using display width (handles UTF-8)
+    int maxNameCols = 6; // minimum "Player" header width
+    int maxScoreCols = 5; // minimum "Score" header width
     for (auto& e : uploader.m_downloadedEntries) {
-        int nameLen = (int)e.playerName.length();
-        if (nameLen > 28) nameLen = 28; // cap at 28
-        if (nameLen > maxNameLen) maxNameLen = nameLen;
+        std::string truncated = TruncateUtf8(e.playerName, 25);
+        int nameCols = Utf8DisplayWidth(truncated);
+        if (nameCols > maxNameCols) maxNameCols = nameCols;
 
         std::string fs = FormatScore(e.score, displayType);
-        int scoreLen = (int)fs.length();
-        if (scoreLen > maxScoreLen) maxScoreLen = scoreLen;
+        int scoreCols = (int)fs.length(); // scores are always ASCII
+        if (scoreCols > maxScoreCols) maxScoreCols = scoreCols;
     }
 
     // Add padding
-    maxNameLen += 1;
-    maxScoreLen += 1;
+    maxNameCols += 1;
+    maxScoreCols += 1;
 
     // Build box-drawing horizontal bars
     std::string rankBar = RepeatStr("─", 6);
-    std::string nBar = RepeatStr("─", maxNameLen + 2);
-    std::string sBar = RepeatStr("─", maxScoreLen + 2);
+    std::string nBar = RepeatStr("─", maxNameCols + 2);
+    std::string sBar = RepeatStr("─", maxScoreCols + 2);
 
     printf(CLR_BOLD "    ├─ Top %d:\n" CLR_RESET, (int)uploader.m_downloadedEntries.size());
     printf(CLR_DIM "    │  ┌%s┬%s┬%s┐\n", rankBar.c_str(), nBar.c_str(), sBar.c_str());
-    printf("    │  │ Rank │ %-*s │ %-*s │\n", maxNameLen, "Player", maxScoreLen, "Score");
+    printf("    │  │ Rank │ %-*s │ %-*s │\n", maxNameCols, "Player", maxScoreCols, "Score");
     printf("    │  ├%s┼%s┼%s┤\n" CLR_RESET, rankBar.c_str(), nBar.c_str(), sBar.c_str());
 
     for (auto& e : uploader.m_downloadedEntries) {
         std::string formattedScore = FormatScore(e.score, displayType);
-        std::string name = e.playerName;
-        if ((int)name.length() > 28) name = name.substr(0, 25) + "...";
+        std::string name = TruncateUtf8(e.playerName, 25);
+
+        // Adjust printf width: add byte/display difference for multi-byte chars
+        int byteLen = (int)name.size();
+        int displayLen = Utf8DisplayWidth(name);
+        int namePadWidth = maxNameCols + (byteLen - displayLen);
 
         printf(CLR_DIM "    │  │ " CLR_RESET CLR_YELLOW "#%-3d" CLR_RESET 
                CLR_DIM " │ " CLR_RESET "%-*s" CLR_DIM " │ " CLR_RESET 
                CLR_GREEN "%-*s" CLR_RESET CLR_DIM " │\n" CLR_RESET,
-               e.rank, maxNameLen, name.c_str(), maxScoreLen, formattedScore.c_str());
+               e.rank, namePadWidth, name.c_str(), maxScoreCols, formattedScore.c_str());
     }
     printf(CLR_DIM "    │  └%s┴%s┴%s┘\n" CLR_RESET, rankBar.c_str(), nBar.c_str(), sBar.c_str());
 }
@@ -729,8 +791,6 @@ int main(int argc, char* argv[]) {
 
         if (uploader.UploadScore(task)) {
             printf(CLR_GREEN " success!\n" CLR_RESET);
-            printf(CLR_BOLD "    ├─ Score changed: " CLR_RESET "%s\n", 
-                   uploader.m_scoreChanged ? CLR_GREEN "yes" CLR_RESET : CLR_YELLOW "no (existing score was better)" CLR_RESET);
             printf(CLR_BOLD "    ├─ New rank:      " CLR_RESET CLR_GREEN "#%d\n" CLR_RESET, uploader.m_newRank);
             
             if (uploader.m_prevRank > 0)
